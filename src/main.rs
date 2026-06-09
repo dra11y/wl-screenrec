@@ -212,8 +212,8 @@ pub struct Args {
     bitrate: Size,
 
     #[clap(long,
-        help="run in a mode where the screen is recorded, but nothing is written to the output file until SIGUSR1 is sent to the process. Then, it writes the most recent N seconds to a file and continues recording", 
-        value_parser=parse_duration
+        help="run in a mode where the screen is recorded, but nothing is written to the output file until SIGUSR1 is sent to the process. Then, it writes the most recent N seconds to a file and continues recording",
+        value_parser=parse_duration,
     )]
     history: Option<Duration>,
 
@@ -664,7 +664,10 @@ impl<S> EncConstructionStage<S> {
                 history_already_triggered,
                 ..
             } => *history_already_triggered = true,
-            EncConstructionStage::Complete(complete_state) => complete_state.enc.trigger_history(),
+            EncConstructionStage::Complete(complete_state) => {
+                eprintln!("SIGUSR1 received, flushing history");
+                complete_state.enc.trigger_history()
+            }
             EncConstructionStage::OutputWentAway(output_went_away_state) => {
                 output_went_away_state.enc.trigger_history()
             }
@@ -674,8 +677,15 @@ impl<S> EncConstructionStage<S> {
 }
 
 enum HistoryState {
-    RecordingHistory(Duration, VecDeque<Packet>), // --history specified, but SIGUSR1 not received yet. State is (duration of history, history)
-    Recording(i64), // --history not specified OR (--history specified and SIGUSR1 has been sent). Data is the PTS offset (in nanoseconds), which is required when using history. If a stream is not present, then assume 0 offset
+    // --history > 0 and/or determining pts_offset
+    RecordingHistory {
+        history_dur: Option<Duration>,
+        history: VecDeque<Packet>,
+    },
+    // pts_offset already determined
+    Recording {
+        pts_offset: i64,
+    },
 }
 
 impl OutputWentAwayState {
@@ -1778,7 +1788,7 @@ impl EncState {
         refresh: Rational,
         transform: Transform,
         roi_screen_coord: Rect, // roi in screen coordinates (0, 0 is screen upper left, which is not necessarily captured frame upper left)
-        history_alreday_triggered: bool,
+        history_already_triggered: bool,
         dri_device: &Path,
     ) -> anyhow::Result<Self> {
         let muxer_options = if let Some(muxer_options) = &args.ffmpeg_muxer_options {
@@ -1966,10 +1976,16 @@ impl EncState {
             ffmpeg_next::format::context::output::dump(&octx, 0, Some(&args.filename));
         }
 
-        let history_state = match args.history {
-            Some(_) if history_alreday_triggered => HistoryState::Recording(0), // SIGUSR1 triggered before negotiation complete
-            Some(history) => HistoryState::RecordingHistory(history, VecDeque::new()),
-            None => HistoryState::Recording(0), // recording since the beginnging, no PTS offset
+        let history_dur = if history_already_triggered {
+            None
+        } else {
+            args.history
+        };
+
+        // we must always collect up to at least the first keyframe to get the initial minimum dts
+        let history_state = HistoryState::RecordingHistory {
+            history_dur,
+            history: VecDeque::new(),
         };
 
         Ok(EncState {
@@ -2030,7 +2046,7 @@ impl EncState {
         let stream = self.octx.stream(encoded.stream()).unwrap();
 
         match &mut self.history_state {
-            HistoryState::Recording(pts_offset) => {
+            HistoryState::Recording { pts_offset } => {
                 let tb = stream.time_base();
                 let pts_offset = *pts_offset * i64::from(tb.1) / i64::from(tb.0) / 1_000_000_000;
 
@@ -2045,10 +2061,24 @@ impl EncState {
                         .medium(),
                     encoded.is_key()
                 );
+
                 encoded.set_dts(encoded.dts().map(|dts| dts - pts_offset));
                 encoded.write_interleaved(&mut self.octx).unwrap();
             }
-            HistoryState::RecordingHistory(history_dur, history) => {
+            HistoryState::RecordingHistory {
+                history_dur: None | Some(Duration::ZERO),
+                history,
+            } => {
+                history.push_back(encoded);
+                // for no history recording, handle finding the min pts after the first keyframe
+                if history.iter().any(|p| p.is_key()) {
+                    self.trigger_history();
+                }
+            }
+            HistoryState::RecordingHistory {
+                history_dur: Some(history_dur),
+                history,
+            } => {
                 history.push_back(encoded);
 
                 // discard old history if necessary
@@ -2170,8 +2200,12 @@ impl EncState {
     }
 
     fn trigger_history(&mut self) {
-        // if we were recording history and got the SIGUSR1 flag
-        if let HistoryState::RecordingHistory(_, hist) = &mut self.history_state {
+        // if we were recording history or waiting for a keyframe
+        if let HistoryState::RecordingHistory {
+            history_dur: _,
+            history: hist,
+        } = &mut self.history_state
+        {
             // write history to container
 
             // find minumum PTS offset of all streams to make sure
@@ -2182,12 +2216,16 @@ impl EncState {
                 .filter_map(|st| hist.iter().find(|p| p.stream() == st.index()))
                 .map(|packet| {
                     let tb = self.octx.stream(packet.stream()).unwrap().time_base();
-                    packet.pts().unwrap() * 1_000_000_000 * tb.0 as i64 / tb.1 as i64
+                    let pts_fallback_to_dts =
+                        packet.dts().or_else(|| packet.pts()).unwrap_or_else(|| {
+                            warn!("packet has no PTS or DTS, defaulting to 0");
+                            0
+                        });
+                    pts_fallback_to_dts * 1_000_000_000 * tb.0 as i64 / tb.1 as i64
                 })
                 .min()
                 .unwrap_or(0);
 
-            eprintln!("SIGUSR1 received, flushing history");
             info!("pts offset is {pts_offset_ns:?}ns");
 
             // grab this before we set history_state
@@ -2195,7 +2233,9 @@ impl EncState {
             swap(hist, &mut hist_moved);
 
             // transition history state
-            self.history_state = HistoryState::Recording(pts_offset_ns);
+            self.history_state = HistoryState::Recording {
+                pts_offset: pts_offset_ns,
+            };
 
             for packet in hist_moved.drain(..) {
                 self.on_encoded_packet(packet);
