@@ -3,7 +3,7 @@ extern crate ffmpeg_next as ffmpeg;
 use std::{
     collections::{HashMap, VecDeque},
     ffi::{CStr, CString, c_int},
-    fmt,
+    fmt, fs,
     hash::Hash,
     io::{self, Write, stdout},
     marker::PhantomData,
@@ -1916,7 +1916,10 @@ impl EncState {
 
             let regular_opts = if codec_id == codec::Id::H264 {
                 let mut d = passed_enc_options.clone();
-                d.set("level", "30");
+                if !d.get("profile").is_some_and(|p| !p.trim().is_empty()) {
+                    d.set("profile", "main");
+                }
+                // d.set("level", "30");
                 d
             } else {
                 passed_enc_options.clone()
@@ -1927,28 +1930,38 @@ impl EncState {
             }
 
             match args.low_power {
-                LowPowerMode::Auto => match enc.open_with(low_power_opts.clone()) {
-                    Ok(enc) => (enc, low_power_opts),
-                    Err(e) => {
-                        info!(
-                            "failed to open encoder in low_power mode ({e}), trying non low_power mode. if you have an intel iGPU, set enable_guc=2 in the i915 module to use the fixed function encoder. pass --low-power=off to suppress this warning"
-                        );
-                        (
-                            make_video_params(
-                                args,
-                                enc_pixfmt,
-                                &encoder,
-                                (enc_w_screen_coord, enc_h_screen_coord),
-                                refresh,
-                                global_header,
-                                &mut hw_device_ctx,
-                                &mut frames_yuv,
-                            )?
-                            .open_with(regular_opts.clone())?,
-                            regular_opts,
-                        )
+                LowPowerMode::Auto => {
+                    let is_intel = fs::read_to_string(dri_device.join("device/vendor"))
+                        .map(|v| v.trim() == "0x8086")
+                        .unwrap_or(false);
+
+                    if is_intel {
+                        match enc.open_with(low_power_opts.clone()) {
+                            Ok(enc) => (enc, low_power_opts),
+                            Err(e) => {
+                                info!(
+                                    "failed to open encoder in low_power mode ({e}), trying non low_power mode. if you have an intel iGPU, set enable_guc=2 in the i915 module to use the fixed function encoder. pass --low-power=off to suppress this warning"
+                                );
+                                (
+                                    make_video_params(
+                                        args,
+                                        enc_pixfmt,
+                                        &encoder,
+                                        (enc_w_screen_coord, enc_h_screen_coord),
+                                        refresh,
+                                        global_header,
+                                        &mut hw_device_ctx,
+                                        &mut frames_yuv,
+                                    )?
+                                    .open_with(regular_opts.clone())?,
+                                    regular_opts,
+                                )
+                            }
+                        }
+                    } else {
+                        (enc.open_with(regular_opts.clone())?, regular_opts)
                     }
-                },
+                }
                 LowPowerMode::On => (enc.open_with(low_power_opts.clone())?, low_power_opts),
                 LowPowerMode::Off => (enc.open_with(regular_opts.clone())?, regular_opts),
             }
