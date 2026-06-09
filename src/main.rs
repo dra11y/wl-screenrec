@@ -684,7 +684,9 @@ enum HistoryState {
     },
     // pts_offset already determined
     Recording {
-        pts_offset: i64,
+        min_dts: HashMap<usize, i64>,
+        last_dts: HashMap<usize, i64>,
+        last_pts: HashMap<usize, i64>,
     },
 }
 
@@ -1928,7 +1930,7 @@ impl EncState {
                 LowPowerMode::Auto => match enc.open_with(low_power_opts.clone()) {
                     Ok(enc) => (enc, low_power_opts),
                     Err(e) => {
-                        eprintln!(
+                        info!(
                             "failed to open encoder in low_power mode ({e}), trying non low_power mode. if you have an intel iGPU, set enable_guc=2 in the i915 module to use the fixed function encoder. pass --low-power=off to suppress this warning"
                         );
                         (
@@ -2043,17 +2045,47 @@ impl EncState {
     }
 
     fn on_encoded_packet(&mut self, mut encoded: Packet) {
-        let stream = self.octx.stream(encoded.stream()).unwrap();
+        let stream_idx = encoded.stream();
+        let stream = self.octx.stream(stream_idx).unwrap();
 
         match &mut self.history_state {
-            HistoryState::Recording { pts_offset } => {
-                let tb = stream.time_base();
-                let pts_offset = *pts_offset * i64::from(tb.1) / i64::from(tb.0) / 1_000_000_000;
+            HistoryState::Recording {
+                min_dts,
+                last_dts,
+                last_pts,
+            } => {
+                let stream = encoded.stream();
+                let min_dts = min_dts.get(&stream).copied().unwrap_or(0);
 
-                encoded.set_pts(Some(encoded.pts().unwrap() - pts_offset));
+                let mut dts = encoded.dts().unwrap_or(0) - min_dts;
+                let mut pts = (encoded.pts().unwrap_or(0) - min_dts).max(dts);
+
+                last_dts
+                    .entry(stream)
+                    .and_modify(|last_dts| {
+                        if *last_dts >= dts {
+                            dts = *last_dts + 1;
+                            pts = pts.max(dts);
+                        }
+                        *last_dts = dts;
+                    })
+                    .or_insert(dts);
+
+                last_pts
+                    .entry(stream)
+                    .and_modify(|last_pts| {
+                        if *last_pts >= pts {
+                            pts = *last_pts + 1;
+                        }
+                        *last_pts = pts;
+                    })
+                    .or_insert(pts);
+
+                encoded.set_dts(Some(dts));
+                encoded.set_pts(Some(pts));
+
                 trace!(
-                    "writing pts={} on {:?} is_key={}",
-                    encoded.pts().unwrap(),
+                    "writing dts={pts} pts={pts} on {:?} is_key={}",
                     self.octx
                         .stream(encoded.stream())
                         .unwrap()
@@ -2062,7 +2094,6 @@ impl EncState {
                     encoded.is_key()
                 );
 
-                encoded.set_dts(encoded.dts().map(|dts| dts - pts_offset));
                 encoded.write_interleaved(&mut self.octx).unwrap();
             }
             HistoryState::RecordingHistory {
@@ -2203,38 +2234,49 @@ impl EncState {
         // if we were recording history or waiting for a keyframe
         if let HistoryState::RecordingHistory {
             history_dur: _,
-            history: hist,
+            history,
         } = &mut self.history_state
         {
             // write history to container
 
-            // find minumum PTS offset of all streams to make sure
-            // that there are no negative PTS values
-            let pts_offset_ns = self
-                .octx
-                .streams()
-                .filter_map(|st| hist.iter().find(|p| p.stream() == st.index()))
-                .map(|packet| {
-                    let tb = self.octx.stream(packet.stream()).unwrap().time_base();
-                    let pts_fallback_to_dts =
-                        packet.dts().or_else(|| packet.pts()).unwrap_or_else(|| {
-                            warn!("packet has no PTS or DTS, defaulting to 0");
-                            0
-                        });
-                    pts_fallback_to_dts * 1_000_000_000 * tb.0 as i64 / tb.1 as i64
-                })
-                .min()
-                .unwrap_or(0);
+            let min_dts = history
+                .iter()
+                .filter_map(|packet| Some((packet.stream(), packet.dts()?)))
+                .fold(HashMap::<usize, i64>::new(), |mut acc, (stream, dts)| {
+                    acc.entry(stream)
+                        .and_modify(|entry| {
+                            if dts < *entry {
+                                *entry = dts;
+                            }
+                        })
+                        .or_insert(dts);
+                    acc
+                });
 
-            info!("pts offset is {pts_offset_ns:?}ns");
+            // // find minumum DTS of all streams (the pts_offset value)
+            // let min_dts = self
+            //     .octx
+            //     .streams()
+            //     .filter_map(|st| history.iter().find(|p| p.stream() == st.index()))
+            //     .filter_map(|packet| {
+            //         let tb = self.octx.stream(packet.stream()).unwrap().time_base();
+            //         let dts = packet.dts()?;
+            //         Some(dts * 1_000_000_000 * tb.0 as i64 / tb.1 as i64)
+            //     })
+            //     .min()
+            //     .unwrap_or(0);
+
+            // info!("min dts is {min_dts:?}");
 
             // grab this before we set history_state
             let mut hist_moved = VecDeque::new();
-            swap(hist, &mut hist_moved);
+            swap(history, &mut hist_moved);
 
             // transition history state
             self.history_state = HistoryState::Recording {
-                pts_offset: pts_offset_ns,
+                min_dts,
+                last_dts: HashMap::new(),
+                last_pts: HashMap::new(),
             };
 
             for packet in hist_moved.drain(..) {
