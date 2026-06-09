@@ -279,9 +279,9 @@ trait CaptureSource: Sized {
 
 #[derive(clap::ValueEnum, Debug, Clone, Default, PartialEq, Eq)]
 enum Codec {
-    #[default]
     Auto,
     Avc,
+    #[default]
     Hevc,
     VP8,
     VP9,
@@ -2021,7 +2021,10 @@ impl EncState {
             selected_format: capture_format,
             format_change: false,
             fps_counter: FpsCounter::new(),
-            fps_limit: args.max_fps.map(FpsLimit::new),
+            fps_limit: Some(FpsLimit::new(
+                args.max_fps
+                    .unwrap_or_else(|| refresh.0 as f64 / refresh.1 as f64),
+            )),
         })
     }
 
